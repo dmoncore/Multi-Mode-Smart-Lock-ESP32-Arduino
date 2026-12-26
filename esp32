@@ -1,0 +1,149 @@
+#include <Keypad.h>
+#include "BluetoothSerial.h"
+#include "AudioFileSourcePROGMEM.h"
+#include "AudioGeneratorMP3.h"
+#include "AudioOutputI2S.h"
+
+#include "unlock.h"   // Access Granted + Spider-Man remix
+#include "warning.h"  // Danger Alarm
+
+BluetoothSerial SerialBT;
+
+#define UNLOCK_OUT_PIN 14  // Arduino Uno-r D8
+#define I2S_LRC        25
+#define I2S_BCLK       26
+#define I2S_DIN        27
+
+AudioGeneratorMP3 *mp3 = nullptr;
+AudioFileSourcePROGMEM *file = nullptr;
+AudioOutputI2S *out = nullptr;
+
+// Non-blocking Uno unlock pulse
+bool unlockPulseActive = false;
+unsigned long unlockPulseStart = 0;
+
+// 4x4 Keypad Setup
+const byte ROWS = 4;
+const byte COLS = 4;
+char keys[ROWS][COLS] = {
+  {'1', '2', '3', 'A'},
+  {'4', '5', '6', 'B'},
+  {'7', '8', '9', 'C'},
+  {'*', '0', '#', 'D'}
+};
+byte rowPins[ROWS] = {32, 33, 19, 18};
+byte colPins[COLS] = {23, 22, 21, 4};
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, ROWS, COLS);
+
+const char CORRECT_PASS[5] = "2007";
+char enteredPass[5];
+byte passIndex = 0;
+
+void stopMP3() {
+  if (mp3 && mp3->isRunning()) {
+    mp3->stop();
+  }
+  if (file) {
+    delete file;
+    file = nullptr;
+  }
+}
+
+void playMP3(const void *data, uint32_t len) {
+  stopMP3();
+  file = new AudioFileSourcePROGMEM(data, len);
+  mp3->begin(file, out);
+}
+
+void triggerUnoUnlock() {
+  Serial.println("ACCESS GRANTED -> Triggering Arduino Uno!");
+  SerialBT.println("Access Granted! Door Unlocked.");
+
+  // Uno-ke 500ms HIGH signal (delay charai, jate audio smooth baje)
+  digitalWrite(UNLOCK_OUT_PIN, HIGH);
+  unlockPulseActive = true;
+  unlockPulseStart = millis();
+
+  playMP3(unlock_mp3, sizeof(unlock_mp3));
+}
+
+void setup() {
+  pinMode(UNLOCK_OUT_PIN, OUTPUT);
+  digitalWrite(UNLOCK_OUT_PIN, LOW);
+
+  Serial.begin(115200);
+  SerialBT.begin("Dhruba_SmartLock");
+  SerialBT.setTimeout(50);
+
+  out = new AudioOutputI2S();
+  out->SetPinout(I2S_BCLK, I2S_LRC, I2S_DIN);
+  out->SetGain(0.8); // Volume: 0.1 (kom) theke 1.2 (beshi)
+
+  mp3 = new AudioGeneratorMP3();
+
+  Serial.println("ESP32 Ready! Keypad, Bluetooth & Custom MP3 Active.");
+}
+
+void loop() {
+  // 1. MP3 continuous play
+  if (mp3 && mp3->isRunning()) {
+    if (!mp3->loop()) {
+      stopMP3();
+    }
+  }
+
+  // 2. 500ms por Uno trigger LOW kora
+  if (unlockPulseActive && (millis() - unlockPulseStart >= 500)) {
+    digitalWrite(UNLOCK_OUT_PIN, LOW);
+    unlockPulseActive = false;
+  }
+
+  // 3. Keypad Check
+  char key = keypad.getKey();
+  if (key) {
+    Serial.print("Key Pressed: ");
+    Serial.println(key);
+
+    if (key == '*') {
+      passIndex = 0;
+      enteredPass[0] = '\0';
+      stopMP3(); // Majhpother audio bondho korte '*' chapo
+      Serial.println("Cleared / Audio Stopped.");
+    } else if (key >= '0' && key <= '9') {
+      if (passIndex < 4) {
+        enteredPass[passIndex++] = key;
+        enteredPass[passIndex] = '\0';
+      }
+
+      if (passIndex == 4) {
+        if (strcmp(enteredPass, CORRECT_PASS) == 0) {
+          triggerUnoUnlock();
+        } else {
+          Serial.print("Wrong Password: ");
+          Serial.println(enteredPass);
+          playMP3(warning_mp3, sizeof(warning_mp3));
+        }
+        passIndex = 0;
+        enteredPass[0] = '\0';
+      }
+    }
+  }
+
+  // 4. Bluetooth Check
+  if (SerialBT.available()) {
+    String btCmd = SerialBT.readStringUntil('\n');
+    btCmd.trim();
+    Serial.print("BT Received: ");
+    Serial.println(btCmd);
+
+    if (btCmd == "2007" || btCmd == "UNLOCK") {
+      triggerUnoUnlock();
+    } else if (btCmd == "STOP") {
+      stopMP3();
+    } else if (btCmd.length() > 0) {
+      playMP3(warning_mp3, sizeof(warning_mp3));
+      SerialBT.println("Wrong Password! Try again.");
+    }
+  }
+}
