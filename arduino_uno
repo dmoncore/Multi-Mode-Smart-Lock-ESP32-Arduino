@@ -1,0 +1,152 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <Adafruit_Fingerprint.h>
+#include <SoftwareSerial.h>
+
+// R307 Fingerprint Sensor (RX = D2, TX = D3)
+SoftwareSerial mySerial(2, 3);
+Adafruit_Fingerprint finger = Adafruit_Fingerprint(&mySerial);
+
+// Pin Definitions
+#define RELAY_PIN         4     // Active-LOW Relay for 12V Solenoid Lock
+#define GREEN_LED         5     // Access Granted LED
+#define RED_LED           6     // Access Denied LED
+#define BUZZER            7     // Active Buzzer
+#define ESP32_TRIGGER_PIN 8     // Receives 500ms HIGH pulse from ESP32 GPIO 14
+#define ACCESS_DELAY      3000  // Door stays unlocked for 3 seconds (ms)
+
+// 1.3" I2C OLED Display (SH1106)
+Adafruit_SH1106G display = Adafruit_SH1106G(128, 64, &Wire, -1);
+
+void updateDisplay(const char* line1, const char* line2) {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setCursor(0, 15);
+  display.print(line1);
+  display.setCursor(0, 40);
+  display.print(line2);
+  display.display();
+}
+
+void grantAccess(const char* title, const char* subtitle) {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setCursor(20, 15);
+  display.print(title);
+  display.setCursor(20, 40);
+  display.print(subtitle);
+  display.display();
+
+  digitalWrite(GREEN_LED, HIGH);
+  digitalWrite(BUZZER, HIGH);
+  delay(200);
+  digitalWrite(BUZZER, LOW);
+
+  // Brief delay before energizing solenoid relay to prevent voltage-drop freeze
+  delay(100);
+
+  digitalWrite(RELAY_PIN, LOW);   // Unlock solenoid (Active LOW)
+  delay(ACCESS_DELAY);            // Keep unlocked for 3 seconds
+  digitalWrite(RELAY_PIN, HIGH);  // Re-lock solenoid
+
+  digitalWrite(GREEN_LED, LOW);
+  updateDisplay("  System", "  Locked");
+}
+
+void denyAccess() {
+  updateDisplay("  Access", "  Denied!");
+  digitalWrite(RED_LED, HIGH);
+
+  // 3-beep warning alarm
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(BUZZER, HIGH);
+    delay(150);
+    digitalWrite(BUZZER, LOW);
+    delay(150);
+  }
+
+  digitalWrite(RED_LED, LOW);
+  delay(1000);
+  updateDisplay("  System", "  Locked");
+}
+
+int checkFingerprint() {
+  int p = finger.getImage();
+  if (p != FINGERPRINT_OK) return -1;
+
+  updateDisplay(" Scanning", "   ...");
+
+  p = finger.image2Tz();
+  if (p != FINGERPRINT_OK) return -1;
+
+  p = finger.fingerFastSearch();
+  if (p != FINGERPRINT_OK) {
+    denyAccess();
+    return -1;
+  }
+
+  grantAccess("Welcome", "Dhruba!");
+  return finger.fingerID;
+}
+
+void checkESP32Trigger() {
+  if (digitalRead(ESP32_TRIGGER_PIN) == HIGH) {
+    // 20ms stability check to ignore electrical noise
+    delay(20);
+    if (digitalRead(ESP32_TRIGGER_PIN) == HIGH) {
+      grantAccess("Access", "Granted!");
+      // Wait until ESP32 pulse returns LOW to prevent re-triggering
+      while (digitalRead(ESP32_TRIGGER_PIN) == HIGH) {
+        delay(10);
+      }
+    }
+  }
+}
+
+void setup() {
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+  pinMode(ESP32_TRIGGER_PIN, INPUT);
+
+  // Keep everything OFF initially (Relay is Active LOW)
+  digitalWrite(RELAY_PIN, HIGH);
+  digitalWrite(GREEN_LED, LOW);
+  digitalWrite(RED_LED, LOW);
+  digitalWrite(BUZZER, LOW);
+
+  // Initialize OLED Display (default I2C address: 0x3C)
+  display.begin(0x3C, true);
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+
+  // Initialize Fingerprint Sensor
+  finger.begin(57600);
+  delay(5);
+
+  if (finger.verifyPassword()) {
+    updateDisplay("  System", "  Ready!");
+    digitalWrite(BUZZER, HIGH);
+    delay(200);
+    digitalWrite(BUZZER, LOW);
+    delay(1500);
+    updateDisplay("  System", "  Locked");
+  } else {
+    updateDisplay("  Sensor", "  Error!");
+    while (1) {
+      delay(1);
+    }
+  }
+}
+
+void loop() {
+  // 1. Check for Keypad / Bluetooth unlock pulse from ESP32
+  checkESP32Trigger();
+
+  // 2. Check for Fingerprint scan
+  checkFingerprint();
+
+  delay(50);
+}
